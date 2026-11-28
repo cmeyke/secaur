@@ -1,3 +1,12 @@
 # generated output of aur-diff.sh / repo-diff.sh — regenerated on every run
 aur.diff
 repo.diff
+
+# generated security-audit reports (one per run, dated or generic)
+aur-audit-report*.md
+
+# local audit scratch data (PKGBUILDs, clones, HTML dumps, patches, ...)
+audit-work/
+
+# local OpenCode configuration
+opencode.jsonc

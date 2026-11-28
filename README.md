@@ -6,20 +6,28 @@ or by an LLM.
 `aur-diff.sh` reports which installed foreign (AUR) packages have updates
 pending and writes a unified diff of the build files (`PKGBUILD` and
 `.SRCINFO`) that each pending update would introduce into `./aur.diff`.
-The output file is always overwritten, so it always reflects the most recent
-check — ideal for reviewing what an AUR upgrade would *actually change*
-before you run it.
+It also resolves the **new AUR packages** those updates would install —
+build or runtime dependencies that are not installed — and includes their
+complete current recipes in the same corpus by default. Every run also
+writes an **orphan section**: `pacman -Qtdq` packages, audit-relevant orphan
+chains, and review-only `pacman -Rns` removal suggestions. The output file
+is always overwritten, so it always reflects the most recent check — ideal
+for reviewing everything an AUR upgrade would actually build before you run
+it, and for removing chains that should not be updated at all.
 
 `aur.diff` is also a ready-made corpus for a model-assisted security audit:
 the bundled [`aur-security-audit`](skills/aur-security-audit/SKILL.md) agent
 skill teaches an LLM the complete workflow — regenerate both corpora
 (`aur.diff` and `repo.diff`), audit every pending update — AUR and
-repository — against its red-flag catalog, verify findings against the AUR,
-the packaging repositories and upstream, and deliver a per-package
-SAFE / REVIEW / BLOCK verdict report. Copy `skills/aur-security-audit/`
-into your agent's skill directory (e.g. `~/.claude/skills/` or
-`~/.agents/skills/`), then simply ask your model to *audit the pending
-updates* — see [Agent skill](#agent-skill) below.
+repository — and every new AUR package the update would install, against
+its red-flag catalog, verify findings against the AUR, the packaging
+repositories and upstream, and deliver a per-package SAFE / REVIEW / BLOCK
+verdict report. Every AUR audit also includes an orphan section: the
+`pacman -Qtdq` list, audit-relevant orphan chains, and review-only
+`pacman -Rns` removal recommendations. Copy `skills/aur-security-audit/` into your agent's skill
+directory (e.g. `~/.claude/skills/` or `~/.agents/skills/`), then simply
+ask your model to *audit the pending updates* — see
+[Agent skill](#agent-skill) below.
 
 Its companion `repo-diff.sh` covers the other half of an upgrade — the
 repository (`pacman -Syu`) side. It refreshes the sync databases
@@ -39,6 +47,7 @@ diffs from the official Arch packaging repositories. See
 |--------------------------|----------------------------------------------------|
 | `-o, --output FILE`      | Write the diffs to `FILE` (default: `./aur.diff`)  |
 | `--include-ignored`      | Also audit updates held back via `IgnorePkg`       |
+| `--no-new`               | Do not audit new AUR packages pulled in as deps    |
 | `-h, --help`             | Show help and exit                                 |
 
 ### Exit status
@@ -46,8 +55,8 @@ diffs from the official Arch packaging repositories. See
 | Code | Meaning                                                            |
 |------|--------------------------------------------------------------------|
 | `0`  | No actionable AUR updates are pending (none at all, or all held back via `IgnorePkg`) |
-| `3`  | Auditable AUR updates are pending; their diffs were written        |
-| `1`  | Error — output may be incomplete; see stderr and notes in the file |
+| `3`  | Auditable AUR updates and/or new AUR packages are pending; the corpus was written |
+| `1`  | Error or incomplete new-package discovery — see stderr and notes in the file |
 | `2`  | Usage error                                                         |
 
 The distinct exit code for "updates pending" makes the script easy to use
@@ -76,19 +85,38 @@ esac
    git history, and everything from that commit up to `HEAD` is saved: the
    upstream commit log, a `--stat` overview of all changed files, and a full
    unified diff of `PKGBUILD` and `.SRCINFO`.
-5. If the installed version is not found in the history (typical for `-git`
+5. New AUR packages are resolved from the audited updates' `.SRCINFO`:
+   `depends`, `makedepends` and `checkdepends` are followed transitively.
+   Installed packages and exact package names available from configured
+   repositories are skipped; each not-installed AUR package found is added
+   once, with the dependency that pulled it in. Because there is no
+   installed baseline, its complete current `PKGBUILD` and `.SRCINFO` are
+   written, plus a list of every file in the repo, its recent commit history,
+   and the full text of any `.install` script. Unresolved names (virtual provides, `.so` deps) are
+   listed in the header rather than guessed. Repository build dependencies
+   are outside this corpus. `--no-new` skips this whole step.
+6. If the installed version is not found in the history (typical for `-git`
    packages whose `pkgver` comes from a `pkgver()` function, or versions
    older than the last 200 build-file commits), the complete current
    `PKGBUILD` is written instead, with an explanatory note.
-6. Updates held back via `IgnorePkg` (from `pacman.conf` — read with
+7. Updates held back via `IgnorePkg` (from `pacman.conf` — read with
    `pacman-conf` when available so `Include=` files are resolved —,
    `paru.conf`, or yay's `config.json`; glob patterns supported) would be
    "pending" forever: they are summarized in the header but not audited, and
    exit `0` is returned when they are the only pending updates.
    `--include-ignored` audits them anyway, marking their sections.
+8. **Orphan analysis is always written.** `pacman -Qtdq` packages are listed
+   with versions. For every audited update and new AUR package, the script
+   walks `Required By` upwards; if the package is only kept installed by
+   orphan(s), the root orphan(s) and a review-only
+   `sudo pacman -Rns <root-orphan>` recommendation are included. Removing a
+   root orphan can eliminate a pending update and its whole new-package
+   chain. The section is present even when there are no orphans or no
+   updates.
 
 The result is a review document: everything you are about to accept when you
-build the update.
+build the update, including the new AUR code the build will execute, plus
+the orphan chains you may want to remove instead.
 
 ## Example output
 
@@ -100,6 +128,7 @@ Trimmed from a real run — the eight pending updates below are held back via
 # generated 2026-09-13 08:26 UTC by aur-diff.sh
 # foreign packages: 63 checked, 62 found in the AUR, 1 local-only (skipped)
 # pending AUR updates: 8 (0 actionable, 8 held back via IgnorePkg)
+# new AUR packages pulled in by those updates: 0 (not installed; full recipes below)
 # held back via IgnorePkg — intentionally not updated, NOT audited
 # (rerun with --include-ignored to audit them anyway):
 #   ttf-ms-win11                             10.0.26200.7462-1 -> 10.0.26200.9168-3
@@ -140,6 +169,65 @@ diff --git a/PKGBUILD b/PKGBUILD
 +pkgrel=3
 ```
 
+If the update pulls in new AUR packages, the corpus continues with a
+full-recipe section per new base — these are not diffs:
+
+```
+# ========================================================================
+# NEW AUR PACKAGES — required by the audited updates (not installed)
+# ========================================================================
+
+# ------------------------------------------------------------------------
+# lib32-libid3tag : 0.16.4-1  (NEW package, not installed; makedepends of lib32-imlib2)
+# ------------------------------------------------------------------------
+# Reason: required by the audited update(s) as a build/runtime dependency.
+# There is no installed version to diff against — audit the whole recipe.
+# AUR: https://aur.archlinux.org/packages/lib32-libid3tag
+
+# all files in the package repo (all are new):
+#   .SRCINFO
+#   .gitignore
+#   .nvchecker.toml
+#   10_utf16.diff
+#   11_unknown_encoding.diff
+#   CVE-2008-2109.patch
+#   LICENSE
+#   LICENSES/0BSD.txt
+#   PKGBUILD
+#   REUSE.toml
+#   id3tag.pc
+
+# Full PKGBUILD (lib32-libid3tag):
+
+--- /dev/null
++++ PKGBUILD (NEW lib32-libid3tag)
+@@ -0,0 +1,44 @@
+...
+```
+
+Every corpus also ends with an orphan section, even when nothing is pending:
+
+```
+# ========================================================================
+# UNNECESSARY ORPHANS (pacman -Qtdq: installed as dependency, required by nothing)
+# ========================================================================
+# 47 package(s). Review before removal; some may be used by locally
+# built software or optional features. pacman -Rns only removes packages
+# that are not required by anything else — review its transaction.
+#
+#   lib32-gst-plugins-base-libs            1.28.9-1
+#   lib32-mpg123                           1.33.7-1
+#   ...
+#
+# Remove reviewed orphan(s) with: sudo pacman -Rns <package> [...]
+
+# Audit-relevant orphan chain(s):
+#   lib32-imlib2 is only needed by orphan root(s): lib32-libcaca
+#     suggested removal (review the transaction):
+#       sudo pacman -Rns lib32-libcaca
+#     (pacman removes lib32-imlib2 and its unneeded dependency chain)
+```
+
 ## Notes & limitations
 
 - **Read-only.** The AUR is only queried; nothing is installed, built or
@@ -155,6 +243,26 @@ diff --git a/PKGBUILD b/PKGBUILD
   resolves `Include=` files) are summarized in the header but not audited —
   they would be "pending" forever otherwise. `--include-ignored` audits them
   anyway and marks their sections as held back.
+- **New AUR packages included by default.** The audited updates' `depends`,
+  `makedepends` and `checkdepends` are resolved transitively; every
+  not-installed AUR package is added once with a full recipe, file list and
+  embedded `.install` scripts. Repository (non-AUR) build deps are outside
+  this corpus — they are signed repo packages; `repo-diff.sh` audits repo
+  *updates*, not new repo installs. `--no-new` restricts the corpus to
+  version diffs again.
+- **Virtual dependencies are best-effort.** Exact package names are resolved
+  through the AUR RPC. Names that are not installed, not an exact repo
+  package, and not an exact AUR package (virtual provides, `.so` deps) are
+  reported in an `# Unresolved dependency names` block instead of guessing a
+  provider. If that block or a discovery warning appears, the new-package
+  set may be incomplete.
+- **Orphan-aware.** `pacman -Qtdq` orphans are always listed, and audited
+  updates/new packages that are only kept installed by orphan(s) are flagged
+  with the root orphan(s) and a review-only `pacman -Rns` command. Pacman
+  orphans are not automatically safe to delete — some are used by locally
+  built software or optional features — so review the transaction. Explicitly
+  installed packages with no dependents are not pacman orphans and are never
+  recommended for removal.
 - **Epochs and split packages** are handled: `epoch:pkgver-pkgrel` versions
   match their commits, and split packages share one section per AUR base.
 - **JSON parsing** uses `jq` or `python3` (an `awk` fallback exists). Force a

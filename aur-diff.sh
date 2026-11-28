@@ -12,13 +12,16 @@
 #
 #   -o, --output FILE      write the diffs to FILE (default: ./aur.diff)
 #       --include-ignored  also audit updates held back via IgnorePkg
+#       --no-new           do not audit new AUR packages pulled in as deps
 #   -h, --help             show this help and exit
 #
 # Exit status:
 #   0   done — no actionable AUR updates are pending (none at all, or all
 #       held back via IgnorePkg; the output file contains a note)
-#   3   done — auditable AUR updates are pending, their diffs were written
-#   1   error — output may be incomplete; see stderr and notes in the file
+#   3   done — auditable AUR updates and/or new AUR packages are pending;
+#       the corpus was written
+#   1   error — output may be incomplete (including incomplete new-package
+#       discovery); see stderr and notes in the file
 #
 # How it works:
 #   1. `pacman -Qm` lists the installed foreign packages with their versions.
@@ -32,16 +35,29 @@
 #      located in the git history, and everything from that commit up to HEAD
 #      is saved: the upstream commit log, a --stat overview of all changed
 #      files, and a full unified diff of PKGBUILD and .SRCINFO.
-#   5. If the installed version is not found in the history (typical for
+#   5. New AUR packages that the audited updates would pull in are included
+#      by default: depends/makedepends/checkdepends of the updated bases and
+#      of every new AUR package are resolved transitively (installed and
+#      repository packages are skipped).
+#      Every not-installed AUR package found this way gets a full-recipe
+#      section (file list, embedded .install files, complete PKGBUILD and
+#      .SRCINFO) because there is no installed version to diff against.
+#      --no-new disables this. Repository (non-AUR) build deps are not
+#      audited here; see repo-diff.sh for the repository side.
+#   6. If the installed version is not found in the history (typical for
 #      -git packages whose pkgver comes from a pkgver() function, or when the
 #      installed version is older than the last SCAN_LIMIT build commits), the
 #      complete current PKGBUILD is written instead, with an explanatory note.
-#   6. Updates held back via IgnorePkg (pacman.conf — preferably read with
+#   7. Updates held back via IgnorePkg (pacman.conf — preferably read with
 #      pacman-conf —, paru.conf, or yay's config.json; glob patterns are
 #      supported) would be "pending" forever. They are summarized in the
 #      output header but not audited; if they are the only pending updates,
 #      exit 0 is returned. Use --include-ignored to audit them anyway (their
 #      sections are marked as held back).
+#   8. Orphan analysis is always written: pacman -Qtdq packages are listed,
+#      and audited updates/new packages that are only kept installed by
+#      orphan(s) are flagged with the root orphan(s) and a review-only
+#      `sudo pacman -Rns <root-orphan>` suggestion. Never removes anything.
 #
 # Requirements: bash, pacman (provides vercmp), curl, diff, plus jq or
 #   python3 for JSON parsing (an awk fallback exists). git is required for
@@ -68,7 +84,23 @@ OUT='aur.diff'
 tmp=''
 JSON_PARSER="${AUR_DIFF_PARSER:-auto}"
 INCLUDE_IGNORED=0
+INCLUDE_NEW=1
+ARCH=''
+DISCOVERY_FAILED=0
 declare -A IGNORE_SEEN=()   # IgnorePkg entries: exact names or glob patterns
+
+# New-package discovery (populated by discover_new_packages).
+declare -a NEW_NAMES=() NEW_BASE_ORDER=()
+declare -A NEW_SEEN=() NEW_BASE_SEEN=() NEW_BASE=() NEW_VER=() NEW_REASON=()
+declare -A DEP_SPEC=() DEP_REASON=() UNRESOLVED=()
+declare -A KNOWN_NAMES=() KNOWN_PROVIDES=()
+
+# Orphan analysis (populated by load_orphans). ORPHAN_ONLY_CACHE stores
+# "1" for a package whose reverse-dependency roots are all orphans and "0"
+# otherwise, so repeated checks stay cheap.
+declare -a ORPHAN_LIST=()
+declare -A ORPHANS=() ORPHAN_ONLY_CACHE=() ORPHAN_VISITING=()
+declare -A ORPHAN_ROOT_VISITING=()
 
 # ----------------------------------------------------------------- helpers ---
 
@@ -80,10 +112,16 @@ Usage: $PROGNAME [OPTIONS]
 
   -o, --output FILE      write the diffs to FILE (default: ./aur.diff)
       --include-ignored  also audit updates held back via IgnorePkg
+      --no-new           do not audit new AUR packages pulled in as deps
   -h, --help             show this help and exit
 
+New AUR packages required by the pending updates (build or runtime
+dependencies that are not installed) are included in the audit by default.
+They have no installed version to diff against, so their complete current
+PKGBUILD and .SRCINFO are written instead. Use --no-new to skip them.
+
 Exit status:  0 no actionable pending AUR updates (none, or all ignored)
-              3 auditable pending updates (diffs written)
+              3 auditable pending updates and/or new packages (written)
               1 error — output may be incomplete (see notes in the file)
 EOF
 }
@@ -245,6 +283,112 @@ is_ignored() { # $1 = package name; rc 0 when held back via IgnorePkg
     return 1
 }
 
+# ------------------------------------------------------ orphan analysis -----
+
+# pacman -Qtdq: installed as a dependency and required by no installed package.
+load_orphans() {
+    local p
+    ORPHAN_LIST=()
+    ORPHANS=()
+    ORPHAN_ONLY_CACHE=()
+    ORPHAN_VISITING=()
+    mapfile -t ORPHAN_LIST < <(pacman -Qtdq 2>/dev/null || true)
+    for p in "${ORPHAN_LIST[@]}"; do
+        ORPHANS[$p]=1
+    done
+}
+
+is_orphan() {
+    [[ -n ${ORPHANS[$1]:-} ]]
+}
+
+# rc 0 when $1 is only needed by orphaned packages. Walks "Required By"
+# upwards; a package with no dependents counts only if pacman -Qtdq lists it
+# (i.e. it was installed as a dependency and is genuinely orphaned). A cycle
+# is treated conservatively as "needed by something else".
+orphan_only() {
+    local pkg=$1 depth=${2:-0}
+    local line dep
+    local -a deps=()
+
+    ((depth <= 25)) || return 1
+    if [[ -n ${ORPHAN_ONLY_CACHE[$pkg]:-} ]]; then
+        [[ ${ORPHAN_ONLY_CACHE[$pkg]} == 1 ]]
+        return
+    fi
+    if [[ -n ${ORPHAN_VISITING[$pkg]:-} ]]; then
+        return 1
+    fi
+    ORPHAN_VISITING[$pkg]=1
+
+    if is_orphan "$pkg"; then
+        ORPHAN_ONLY_CACHE[$pkg]=1
+        unset "ORPHAN_VISITING[$pkg]"
+        return 0
+    fi
+
+    line=$(pacman -Qi "$pkg" 2>/dev/null |
+        awk -F': ' '/^Required By/{print $2; exit}') || line=''
+    if [[ -z $line || $line == 'None' ]]; then
+        ORPHAN_ONLY_CACHE[$pkg]=0
+        unset "ORPHAN_VISITING[$pkg]"
+        return 1
+    fi
+
+    read -r -a deps <<<"$line"
+    for dep in "${deps[@]}"; do
+        if ! orphan_only "$dep" $((depth + 1)); then
+            ORPHAN_ONLY_CACHE[$pkg]=0
+            unset "ORPHAN_VISITING[$pkg]"
+            return 1
+        fi
+    done
+    ORPHAN_ONLY_CACHE[$pkg]=1
+    unset "ORPHAN_VISITING[$pkg]"
+    return 0
+}
+
+pkg_version() {
+    pacman -Q "$1" 2>/dev/null | awk '{print $2; exit}'
+}
+
+# Walk the reverse-dependency chain and print the pacman-orphan root(s) that
+# make $1 unnecessary. Removing a root with `pacman -Rns` also removes the
+# now-unneeded dependency chain (including $1) if nothing else needs it.
+_orphan_roots() {
+    local pkg=$1 depth=${2:-0}
+    local line dep
+    local -a deps=()
+
+    ((depth <= 25)) || return 0
+    if [[ -n ${ORPHAN_ROOT_VISITING[$pkg]:-} ]]; then
+        return 0
+    fi
+    ORPHAN_ROOT_VISITING[$pkg]=1
+
+    if is_orphan "$pkg"; then
+        printf '%s\n' "$pkg"
+        unset "ORPHAN_ROOT_VISITING[$pkg]"
+        return 0
+    fi
+
+    line=$(pacman -Qi "$pkg" 2>/dev/null |
+        awk -F': ' '/^Required By/{print $2; exit}') || line=''
+    if [[ -n $line && $line != 'None' ]]; then
+        read -r -a deps <<<"$line"
+        for dep in "${deps[@]}"; do
+            _orphan_roots "$dep" $((depth + 1))
+        done
+    fi
+    unset "ORPHAN_ROOT_VISITING[$pkg]"
+    return 0
+}
+
+list_orphan_roots() {
+    ORPHAN_ROOT_VISITING=()
+    _orphan_roots "$1" 0 | sort -u
+}
+
 # ------------------------------------------------------- AUR RPC (version db) --
 
 # Parse an AUR RPC v5 info response from stdin;
@@ -310,6 +454,271 @@ rpc_query() {
     if ((${#batch[@]} > 0)); then
         rpc_query_batch "${batch[@]}"
     fi
+}
+
+# Non-fatal variant for dependency discovery: a failed dependency lookup must
+# not discard an otherwise valid update corpus. Prints the same TSV lines.
+rpc_query_batch_soft() {
+    local -a args=()
+    local name resp
+    for name in "$@"; do
+        args+=(--data-urlencode "arg[]=$name")
+    done
+    resp=$(curl "${CURL_OPTS[@]}" -G "$AUR_RPC_URL" "${args[@]}") || return 1
+    [[ $resp == *'"results"'* ]] || return 1
+    parse_rpc <<<"$resp"
+}
+
+rpc_query_soft() {
+    local -a batch=()
+    local name
+    for name in "$@"; do
+        batch+=("$name")
+        if ((${#batch[@]} >= RPC_CHUNK_SIZE)); then
+            rpc_query_batch_soft "${batch[@]}" || return 1
+            batch=()
+        fi
+    done
+    if ((${#batch[@]} > 0)); then
+        rpc_query_batch_soft "${batch[@]}" || return 1
+    fi
+}
+
+# ----------------------------------------------- new-package discovery ------
+
+# Clone a base once into $tmp/repos; reused by the diff and new-package
+# sections. Returns non-zero (without dying) on clone failure.
+ensure_repo() {
+    local pbase=$1
+    local repo="$tmp/repos/$pbase"
+    [[ -d $repo ]] && return 0
+    mkdir -p "$tmp/repos" 2>/dev/null || true
+    if GIT_TERMINAL_PROMPT=0 git clone -q --single-branch --no-checkout \
+            "$AUR_GIT_URL/$pbase.git" "$repo" 2>/dev/null; then
+        return 0
+    fi
+    rm -rf "$repo" 2>/dev/null || true
+    return 1
+}
+
+# Dependency/provides name without version constraints or description.
+dep_name() {
+    local d=$1
+    d=${d%%:*}
+    d=${d%%[<>=]*}
+    printf '%s' "$d"
+}
+
+# Print values of a .SRCINFO key for the base (pkg="") or one package.
+# $1 = .SRCINFO text, $2 = key (depends, makedepends, checkdepends,
+# provides, ...), $3 = architecture, $4 = package name (optional).
+srcinfo_values() {
+    local src=$1 key=$2 arch=$3 pkg=${4:-}
+    awk -v want_key="$key" -v arch="$arch" -v want_pkg="$pkg" '
+        /^pkgbase[[:space:]]*=/ { sect = ""; next }
+        /^pkgname[[:space:]]*=/ {
+            sect = $0
+            sub(/^pkgname[[:space:]]*=[[:space:]]*/, "", sect)
+            sub(/[[:space:]]+$/, "", sect)
+            next
+        }
+        /^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*=/ {
+            line = $0
+            sub(/^[[:space:]]*/, "", line)
+            eq = index(line, "=")
+            if (!eq) next
+            k = substr(line, 1, eq - 1)
+            gsub(/[[:space:]]/, "", k)
+            v = substr(line, eq + 1)
+            sub(/^[[:space:]]*/, "", v)
+            sub(/[[:space:]]+$/, "", v)
+            if (want_pkg == "" ? sect != "" : sect != want_pkg) next
+            if (k == want_key || k == want_key "_" arch) print v
+        }' <<<"$src"
+}
+
+# Find AUR packages that the audited updates would newly install (makedepends
+# and checkdepends of the updated bases, plus depends/makedepends/checkdepends
+# of every new AUR package, resolved transitively). Installed packages and
+# repository packages are skipped; unmatched names are reported as unresolved.
+discover_new_packages() {
+    local -a wave=() probe=() missing=() query_names=()
+    local -A probe_spec=() missing_seen=() found=()
+    local b n iv rv ig src kind dep name spec pb ver rpc_out pkg
+    local -a next_wave=()
+    local max_packages=500
+
+    # Seed from every audited base.
+    for b in "${bases[@]}"; do
+        if ! ensure_repo "$b"; then
+            DISCOVERY_FAILED=1
+            continue
+        fi
+        src=$(git -C "$tmp/repos/$b" show 'HEAD:.SRCINFO' 2>/dev/null) || src=''
+        if [[ -z $src ]]; then
+            DISCOVERY_FAILED=1
+            continue
+        fi
+        for kind in depends makedepends checkdepends; do
+            while IFS= read -r dep; do
+                [[ -n $dep ]] || continue
+                name=$(dep_name "$dep")
+                [[ -n $name ]] || continue
+                [[ -n ${DEP_SPEC[$name]:-} ]] || DEP_SPEC[$name]=$dep
+                [[ -n ${DEP_REASON[$name]:-} ]] || DEP_REASON[$name]="$kind of $b"
+                wave+=("$name")
+            done < <(srcinfo_values "$src" "$kind" "$ARCH" "")
+        done
+        while IFS= read -r dep; do
+            [[ -n $dep ]] || continue
+            name=$(dep_name "$dep")
+            [[ -n $name ]] && KNOWN_PROVIDES[$name]=1
+        done < <(srcinfo_values "$src" provides "$ARCH" "")
+        while IFS=$'\t' read -r n iv rv ig; do
+            [[ -n ${n:-} ]] || continue
+            KNOWN_NAMES[$n]=1
+            for kind in depends makedepends checkdepends; do
+                while IFS= read -r dep; do
+                    [[ -n $dep ]] || continue
+                    name=$(dep_name "$dep")
+                    [[ -n $name ]] || continue
+                    [[ -n ${DEP_SPEC[$name]:-} ]] || DEP_SPEC[$name]=$dep
+                    [[ -n ${DEP_REASON[$name]:-} ]] || DEP_REASON[$name]="$kind of $n"
+                    wave+=("$name")
+                done < <(srcinfo_values "$src" "$kind" "$ARCH" "$n")
+            done
+            while IFS= read -r dep; do
+                [[ -n $dep ]] || continue
+                name=$(dep_name "$dep")
+                [[ -n $name ]] && KNOWN_PROVIDES[$name]=1
+            done < <(srcinfo_values "$src" provides "$ARCH" "$n")
+        done <<<"${base_groups[$b]}"
+    done
+
+    while ((${#wave[@]} > 0)); do
+        if ((${#NEW_NAMES[@]} > max_packages)); then
+            UNRESOLVED['(limit)']="new-package limit ($max_packages) exceeded"
+            DISCOVERY_FAILED=1
+            break
+        fi
+
+        # Deduplicate and drop packages already known to be installed,
+        # pending, new, or provided by a new package.
+        probe=()
+        probe_spec=()
+        for spec in "${wave[@]}"; do
+            name=$(dep_name "$spec")
+            [[ -n $name ]] || continue
+            [[ -n ${NEW_SEEN[$name]:-} || -n ${KNOWN_NAMES[$name]:-} ]] && continue
+            [[ -n ${KNOWN_PROVIDES[$name]:-} ]] && continue
+            [[ -n ${probe_spec[$name]:-} ]] && continue
+            probe_spec[$name]=1
+            if [[ -n ${DEP_SPEC[$name]:-} ]]; then
+                probe+=("${DEP_SPEC[$name]}")
+            else
+                probe+=("$name")
+            fi
+        done
+        wave=()
+        ((${#probe[@]} > 0)) || break
+
+        # pacman -T prints the deps that are not satisfied by installed
+        # packages; version constraints are preserved in the specs above.
+        missing=()
+        mapfile -t missing < <(pacman -T "${probe[@]}" 2>/dev/null || true)
+        query_names=()
+        missing_seen=()
+        for spec in "${missing[@]}"; do
+            name=$(dep_name "$spec")
+            [[ -n $name ]] || continue
+            [[ -n ${missing_seen[$name]:-} ]] && continue
+            missing_seen[$name]=1
+            # Repository packages are installed from signed repos, not AUR;
+            # they are outside this corpus. Exact-name check only.
+            if pacman -Si "$name" >/dev/null 2>&1; then
+                continue
+            fi
+            query_names+=("$name")
+        done
+        ((${#query_names[@]} > 0)) || break
+
+        if ! rpc_out=$(rpc_query_soft "${query_names[@]}"); then
+            DISCOVERY_FAILED=1
+            break
+        fi
+        found=()
+        next_wave=()
+        while IFS=$'\t' read -r n ver pb; do
+            [[ -n ${n:-} ]] || continue
+            found[$n]=1
+            unset "UNRESOLVED[$n]" 2>/dev/null || true
+            if [[ -n ${NEW_SEEN[$n]:-} ]]; then
+                continue
+            fi
+            # A version-constrained dep can name an installed-but-older AUR
+            # package; that is a pending update, not a new package.
+            if pacman -Q "$n" >/dev/null 2>&1; then
+                continue
+            fi
+            NEW_SEEN[$n]=1
+            NEW_NAMES+=("$n")
+            NEW_BASE[$n]=$pb
+            NEW_VER[$n]=$ver
+            NEW_REASON[$n]=${DEP_REASON[$n]:-}
+            if [[ -z ${NEW_BASE_SEEN[$pb]:-} ]]; then
+                NEW_BASE_SEEN[$pb]=1
+                NEW_BASE_ORDER+=("$pb")
+            fi
+
+            if ! ensure_repo "$pb"; then
+                DISCOVERY_FAILED=1
+                continue
+            fi
+            src=$(git -C "$tmp/repos/$pb" show 'HEAD:.SRCINFO' 2>/dev/null) || src=''
+            if [[ -z $src ]]; then
+                DISCOVERY_FAILED=1
+                continue
+            fi
+            for kind in depends makedepends checkdepends; do
+                while IFS= read -r dep; do
+                    [[ -n $dep ]] || continue
+                    name=$(dep_name "$dep")
+                    [[ -n $name ]] || continue
+                    [[ -n ${DEP_SPEC[$name]:-} ]] || DEP_SPEC[$name]=$dep
+                    [[ -n ${DEP_REASON[$name]:-} ]] || DEP_REASON[$name]="$kind of $n"
+                    next_wave+=("$name")
+                done < <(srcinfo_values "$src" "$kind" "$ARCH" "$n")
+            done
+            for kind in depends makedepends checkdepends; do
+                while IFS= read -r dep; do
+                    [[ -n $dep ]] || continue
+                    name=$(dep_name "$dep")
+                    [[ -n $name ]] || continue
+                    [[ -n ${DEP_SPEC[$name]:-} ]] || DEP_SPEC[$name]=$dep
+                    [[ -n ${DEP_REASON[$name]:-} ]] || DEP_REASON[$name]="$kind of $pb"
+                    next_wave+=("$name")
+                done < <(srcinfo_values "$src" "$kind" "$ARCH" "")
+            done
+            for pkg in "$n" ""; do
+                while IFS= read -r dep; do
+                    [[ -n $dep ]] || continue
+                    name=$(dep_name "$dep")
+                    if [[ -n $name ]]; then
+                        KNOWN_PROVIDES[$name]=1
+                        unset "UNRESOLVED[$name]" 2>/dev/null || true
+                    fi
+                done < <(srcinfo_values "$src" provides "$ARCH" "$pkg")
+            done
+        done <<<"$rpc_out"
+
+        # Names that were queried but not returned by the AUR RPC are not
+        # exact AUR packages (often virtual deps or repo providers).
+        for name in "${query_names[@]}"; do
+            [[ -n ${found[$name]:-} ]] && continue
+            UNRESOLVED[$name]=${DEP_REASON[$name]:-}
+        done
+        wave=("${next_wave[@]}")
+    done
 }
 
 # ------------------------------------------------- AUR git history digging ---
@@ -453,12 +862,9 @@ emit_base_section() {
         return 0
     fi
 
-    if [[ ! -d $repo ]]; then
-        if ! GIT_TERMINAL_PROMPT=0 git clone -q --single-branch --no-checkout \
-                "$AUR_GIT_URL/$pbase.git" "$repo" 2>/dev/null; then
-            printf '# ERROR: could not clone %s from the AUR (removed or renamed?)\n' "$pbase"
-            return 1
-        fi
+    if ! ensure_repo "$pbase"; then
+        printf '# ERROR: could not clone %s from the AUR (removed or renamed?)\n' "$pbase"
+        return 1
     fi
 
     # distinct installed versions of the group (split packages are usually equal)
@@ -506,6 +912,96 @@ emit_base_section() {
     return 0
 }
 
+# One NEW AUR base's review section. There is no installed version to diff
+# against, so the complete current recipe is emitted instead.
+# $1 = pkgbase, $2 = group lines: "name<TAB>version<TAB>reason".
+emit_new_base_section() {
+    local pbase=$1 group=$2
+    local repo="$tmp/repos/$pbase"
+    local n ver reason count=0 rc=0 f
+
+    count=$(grep -c . <<<"$group")
+
+    printf '\n'
+    printf '# ------------------------------------------------------------------------\n'
+    if ((count == 1)); then
+        IFS=$'\t' read -r n ver reason <<<"$group"
+        printf '# %s : %s  (NEW package, not installed; %s)\n' "$n" "$ver" "$reason"
+    else
+        printf '# %s — NEW AUR base with %d package(s), not installed:\n' "$pbase" "$count"
+        while IFS=$'\t' read -r n ver reason; do
+            [[ -n ${n:-} ]] || continue
+            printf '#   %-38s %-18s (%s)\n' "$n" "$ver" "$reason"
+        done <<<"$group"
+    fi
+    printf '# ------------------------------------------------------------------------\n'
+    printf '# Reason: required by the audited update(s) as a build/runtime dependency.\n'
+    printf '# There is no installed version to diff against — audit the whole recipe.\n'
+    printf '# AUR: %s/packages/%s\n' "$AUR_GIT_URL" "$pbase"
+
+    if ! have git; then
+        printf '# NOTE: git is not available — cannot list or emit the package files.\n'
+        return 1
+    fi
+    if ! ensure_repo "$pbase"; then
+        printf '# ERROR: could not clone %s from the AUR (removed or renamed?)\n' "$pbase"
+        return 1
+    fi
+
+    printf '\n# all files in the package repo (all are new):\n'
+    git -C "$repo" ls-tree -r --name-only HEAD | sed 's/^/#   /'
+
+    printf '\n# recent commits (new package; no installed baseline):\n'
+    git -C "$repo" log --format='#   %h %ad %an %s' --date=short -10
+
+    # .install scripts run as root at install time; always embed them.
+    while IFS= read -r f; do
+        [[ $f == *.install ]] || continue
+        printf '\n# %s (full):\n\n' "$f"
+        rc=0
+        if git -C "$repo" show "HEAD:$f" >"$tmp/file.current" 2>/dev/null; then
+            diff -u --label /dev/null --label "$f (NEW)" /dev/null "$tmp/file.current" || rc=$?
+            if ((rc > 1)); then
+                printf '# ERROR: diff of %s failed\n' "$f"
+            fi
+        else
+            printf '# ERROR: could not read %s\n' "$f"
+        fi
+    done < <(git -C "$repo" ls-tree -r --name-only HEAD)
+
+    printf '\n# Full PKGBUILD (%s):\n\n' "$pbase"
+    rc=0
+    if git -C "$repo" show 'HEAD:PKGBUILD' >"$tmp/PKGBUILD.current" 2>/dev/null; then
+        diff -u --label /dev/null --label "PKGBUILD (NEW $pbase)" \
+            /dev/null "$tmp/PKGBUILD.current" || rc=$?
+        if ((rc > 1)); then
+            printf '# ERROR: diff of the full PKGBUILD failed\n'
+            return 1
+        fi
+    else
+        printf '# ERROR: could not read the PKGBUILD from the AUR repo\n'
+        return 1
+    fi
+
+    printf '\n# Full .SRCINFO (%s):\n\n' "$pbase"
+    rc=0
+    if git -C "$repo" show 'HEAD:.SRCINFO' >"$tmp/SRCINFO.current" 2>/dev/null; then
+        diff -u --label /dev/null --label ".SRCINFO (NEW $pbase)" \
+            /dev/null "$tmp/SRCINFO.current" || rc=$?
+        if ((rc > 1)); then
+            printf '# ERROR: diff of .SRCINFO failed\n'
+        fi
+    else
+        printf '# NOTE: .SRCINFO is missing from the package repo.\n'
+    fi
+
+    printf '\n# NOTE: files other than PKGBUILD/.SRCINFO/.install are not embedded;\n'
+    printf '#       fetch each one from %s/cgit/aur.git/plain/<file>?h=%s\n' \
+        "$AUR_GIT_URL" "$pbase"
+    printf '#       before giving a verdict (patches, service files, hooks, ...).\n'
+    return 0
+}
+
 # ------------------------------------------------------------------- main ----
 
 main() {
@@ -526,6 +1022,9 @@ main() {
             --include-ignored)
                 INCLUDE_IGNORED=1
                 shift ;;
+            --no-new)
+                INCLUDE_NEW=0
+                shift ;;
             -h|--help)
                 usage
                 exit 0 ;;
@@ -544,6 +1043,15 @@ main() {
     check_deps
     choose_parser
     load_ignore_lists
+    load_orphans
+    ARCH=''
+    if have pacman-conf; then
+        ARCH=$(pacman-conf Architecture 2>/dev/null | head -n1) || ARCH=''
+    fi
+    [[ -n $ARCH ]] || ARCH=$(uname -m)
+    case $ARCH in
+        x86_64_v*) ARCH='x86_64' ;;   # .SRCINFO uses the base architecture
+    esac
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/aur-diff.XXXXXX") || die 'mktemp failed'
     body="$tmp/body"
     : >"$body"
@@ -600,6 +1108,54 @@ main() {
         done
     fi
 
+    # group the audited packages by AUR base (split packages share one build)
+    local b groups_count=0 igflag
+    local -A seen_base=() base_groups=()
+    local -a bases=() orphan_updates=() orphan_deps=()
+    for n in "${audit[@]}"; do
+        b=${base[$n]}
+        if [[ -z ${seen_base[$b]:-} ]]; then
+            seen_base[$b]=1
+            bases+=("$b")
+        fi
+        if [[ -n ${base_groups[$b]:-} ]]; then
+            base_groups[$b]+=$'\n'
+        fi
+        if is_ignored "$n"; then
+            igflag='held'
+        else
+            igflag=''
+        fi
+        base_groups[$b]+="$n"$'\t'"${installed[$n]}"$'\t'"${remote[$n]}"$'\t'"$igflag"
+    done
+
+    # 3a) orphan analysis: flag audited updates only needed by orphans ---------
+    for n in "${audit[@]}"; do
+        if orphan_only "$n"; then
+            orphan_updates+=("$n")
+        fi
+    done
+
+    # 3b) resolve new AUR packages pulled in by the audited updates -----------
+    if ((INCLUDE_NEW)) && ((${#audit[@]} > 0)); then
+        printf '  resolving new AUR packages required by the audited updates...\n'
+        discover_new_packages
+        if ((${#NEW_NAMES[@]} > 0)); then
+            printf '  found %d new AUR package(s) — full recipes will be included\n' \
+                "${#NEW_NAMES[@]}"
+        else
+            printf '  no new AUR packages required\n'
+        fi
+    fi
+    if ((${#orphan_updates[@]} > 0)); then
+        printf '  %s only needed by orphan(s) — removal suggestions included\n' \
+            "${orphan_updates[*]}"
+    fi
+    if ((${#ORPHAN_LIST[@]} > 0)); then
+        printf '  %d orphaned package(s) listed — see the UNNECESSARY ORPHANS section\n' \
+            "${#ORPHAN_LIST[@]}"
+    fi
+
     # 4) assemble the output ---------------------------------------------------
     {
         printf '# aur.diff — diffs of pending AUR package updates\n'
@@ -611,6 +1167,19 @@ main() {
         fi
         printf '# pending AUR updates: %d (%d actionable, %d held back via IgnorePkg)\n' \
             "${#pending[@]}" "${#actionable[@]}" "${#heldback[@]}"
+        if ((INCLUDE_NEW)); then
+            printf '# new AUR packages pulled in by those updates: %d (not installed; full recipes below)\n' \
+                "${#NEW_NAMES[@]}"
+        else
+            printf '# new AUR packages pulled in by those updates: NOT audited (--no-new)\n'
+        fi
+        if ((DISCOVERY_FAILED)); then
+            printf '# WARNING: new-package discovery was incomplete — see notes below\n'
+        fi
+        printf '# orphaned packages (pacman -Qtdq): %d\n' "${#ORPHAN_LIST[@]}"
+        if ((${#orphan_updates[@]} > 0)); then
+            printf '# audited update(s) only needed by orphans: %s\n' "${orphan_updates[*]}"
+        fi
         if ((${#heldback[@]} > 0)); then
             if ((INCLUDE_IGNORED)); then
                 printf '# held-back (IgnorePkg) updates are INCLUDED in this audit (--include-ignored)\n'
@@ -634,30 +1203,24 @@ main() {
                     printf '#   %-40s %s -> %s\n' "$n" "${installed[$n]}" "${remote[$n]}"
                 fi
             done
+            if ((${#NEW_NAMES[@]} > 0)); then
+                printf '\n# New AUR packages (not installed; required by the updates above):\n'
+                for n in "${NEW_NAMES[@]}"; do
+                    printf '#   + %-38s %-18s (%s)\n' \
+                        "$n" "${NEW_VER[$n]}" "${NEW_REASON[$n]}"
+                done
+            fi
+        fi
+        if ((${#UNRESOLVED[@]} > 0)); then
+            printf '\n# Unresolved dependency names (not installed, not in a repo, not an exact AUR package):\n'
+            while IFS= read -r n; do
+                printf '#   %-38s (%s)\n' "$n" "${UNRESOLVED[$n]}"
+            done < <(printf '%s\n' "${!UNRESOLVED[@]}" | sort)
+            printf '#   (virtual/repo-provided deps can appear here; verify manually)\n'
         fi
     } >>"$body"
 
-    # group the audited packages by AUR base (split packages share one build)
-    local b groups_count=0 igflag
-    local -A seen_base=() base_groups=()
-    local -a bases=()
-    for n in "${audit[@]}"; do
-        b=${base[$n]}
-        if [[ -z ${seen_base[$b]:-} ]]; then
-            seen_base[$b]=1
-            bases+=("$b")
-        fi
-        if [[ -n ${base_groups[$b]:-} ]]; then
-            base_groups[$b]+=$'\n'
-        fi
-        if is_ignored "$n"; then
-            igflag='held'
-        else
-            igflag=''
-        fi
-        base_groups[$b]+="$n"$'\t'"${installed[$n]}"$'\t'"${remote[$n]}"$'\t'"$igflag"
-    done
-
+    # 5) update sections ------------------------------------------------------
     for b in "${bases[@]}"; do
         groups_count=$(grep -c . <<<"${base_groups[$b]}")
         printf '  diffing %s (%d pending package(s))...\n' "$b" "$groups_count"
@@ -667,17 +1230,98 @@ main() {
         fi
     done
 
-    # 5) publish — the output file is always overwritten -------------------------
+    # 6) new AUR package sections ---------------------------------------------
+    if ((${#NEW_NAMES[@]} > 0)); then
+        {
+            printf '\n# ========================================================================\n'
+            printf '# NEW AUR PACKAGES — required by the audited updates (not installed)\n'
+            printf '# ========================================================================\n'
+        } >>"$body"
+
+        local -A new_groups=()
+        local pbase
+        for n in "${NEW_NAMES[@]}"; do
+            pbase=${NEW_BASE[$n]}
+            if [[ -n ${new_groups[$pbase]:-} ]]; then
+                new_groups[$pbase]+=$'\n'
+            fi
+            new_groups[$pbase]+="$n"$'\t'"${NEW_VER[$n]}"$'\t'"${NEW_REASON[$n]}"
+        done
+        for pbase in "${NEW_BASE_ORDER[@]}"; do
+            groups_count=$(grep -c . <<<"${new_groups[$pbase]:-}")
+            printf '  including %s (%d new package(s))...\n' "$pbase" "$groups_count"
+            if ! emit_new_base_section "$pbase" "${new_groups[$pbase]}" >>"$body"; then
+                printf '%s: warning: could not fully process new AUR base %s\n' \
+                    "$PROGNAME" "$pbase" >&2
+                failed=$((failed + 1))
+            fi
+        done
+    fi
+
+    # 6b) unnecessary-orphan section ------------------------------------------
+    {
+        printf '\n# ========================================================================\n'
+        printf '# UNNECESSARY ORPHANS (pacman -Qtdq: installed as dependency, required by nothing)\n'
+        printf '# ========================================================================\n'
+        if ((${#ORPHAN_LIST[@]} == 0)); then
+            printf '# None found.\n'
+        else
+            printf '# %d package(s). Review before removal; some may be used by locally\n' "${#ORPHAN_LIST[@]}"
+            printf '# built software or optional features. pacman -Rns only removes packages\n'
+            printf '# that are not required by anything else — review its transaction.\n#\n'
+            for n in "${ORPHAN_LIST[@]}"; do
+                printf '#   %-38s %s\n' "$n" "$(pkg_version "$n")"
+            done
+            printf '#\n# Remove reviewed orphan(s) with: sudo pacman -Rns <package> [...]\n'
+        fi
+        if ((${#orphan_updates[@]} > 0)); then
+            printf '\n# Audit-relevant orphan chain(s):\n'
+            for n in "${orphan_updates[@]}"; do
+                orphan_deps=()
+                mapfile -t orphan_deps < <(list_orphan_roots "$n")
+                if ((${#orphan_deps[@]} > 0)); then
+                    printf '#   %s is only needed by orphan root(s): %s\n' \
+                        "$n" "${orphan_deps[*]}"
+                    printf '#     suggested removal (review the transaction):\n'
+                    printf '#       sudo pacman -Rns %s\n' "${orphan_deps[*]}"
+                    printf '#     (pacman removes %s and its unneeded dependency chain)\n' "$n"
+                else
+                    printf '#   %s is only needed via an orphan chain\n' "$n"
+                    printf '#     inspect it with: pactree -r %s\n' "$n"
+                    printf '#     suggested removal (review the transaction):\n'
+                    printf '#       sudo pacman -Rns <orphan root(s)>\n'
+                fi
+            done
+            if ((${#NEW_NAMES[@]} > 0)); then
+                printf '#   Removing an audited update also removes the new AUR package chain\n'
+                printf '#   it requires (see the NEW AUR PACKAGES block above).\n'
+            fi
+        fi
+    } >>"$body"
+
+    # 7) publish — the output file is always overwritten -------------------------
     if ! cat "$body" >"$OUT" 2>/dev/null; then
         die "cannot write to output file: $OUT"
     fi
 
-    if ((failed > 0)); then
-        printf '%s: diffs for %d of the pending update(s) could not be produced — %s may be incomplete\n' \
-            "$PROGNAME" "$failed" "$OUT" >&2
+    if ((failed > 0 || DISCOVERY_FAILED > 0)); then
+        if ((DISCOVERY_FAILED)); then
+            printf '%s: warning: new-package discovery was incomplete — %s may miss packages\n' \
+                "$PROGNAME" "$OUT" >&2
+        fi
+        if ((failed > 0)); then
+            printf '%s: %d section(s) could not be fully produced — %s may be incomplete\n' \
+                "$PROGNAME" "$failed" "$OUT" >&2
+        fi
         exit 1
     elif ((${#audit[@]} > 0)); then
-        printf '%d pending AUR update(s) audited — diffs written to %s\n' "${#audit[@]}" "$OUT"
+        if ((${#NEW_NAMES[@]} > 0)); then
+            printf '%d pending AUR update(s) and %d new AUR package(s) audited — written to %s\n' \
+                "${#audit[@]}" "${#NEW_NAMES[@]}" "$OUT"
+        else
+            printf '%d pending AUR update(s) audited — diffs written to %s\n' \
+                "${#audit[@]}" "$OUT"
+        fi
         exit 3
     elif ((${#heldback[@]} > 0)); then
         printf 'No actionable AUR updates — %d update(s) held back via IgnorePkg (noted in %s).\n' \

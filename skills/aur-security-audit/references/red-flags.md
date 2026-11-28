@@ -5,6 +5,12 @@ default verdict: any Critical → BLOCK · High → BLOCK unless the package's
 nature clearly justifies it (then REVIEW) · Medium → REVIEW · Low → note
 under the verdict. "Normal" rows never block an update on their own.
 
+**New AUR package sections** have no installed baseline: apply §1–§5 and §7
+to the complete current PKGBUILD, and §6 to every file in the package repo
+(all files are new). Being "only a build dependency" is not a mitigating
+factor — its PKGBUILD still executes at build time. A brand-new or
+zero-vote package with heavy shell logic is a §7 context signal.
+
 ## 1. Version sanity (pkgver / pkgrel / epoch)
 
 Normal: pkgver bumped to the next upstream release, pkgrel reset to `1`,
@@ -115,6 +121,28 @@ packaging changes and repo-side anomalies:
 
 Verdict semantics are unchanged; the higher baseline trust means SAFE
 verdicts are common and REVIEW/BLOCK require concrete evidence.
+
+## 9. System orphans (always check)
+
+`pacman -Qtdq` lists packages installed as dependencies that no installed
+package requires. Orphans are not malicious by themselves, but an orphan
+chain in the audit's dependency graph is a removal opportunity: deleting it
+can eliminate an update, a new-package chain, or a known-vulnerable
+dependency. This check is mandatory for every AUR audit, even when no
+updates are pending.
+
+| Signal | Severity | Why |
+|---|---|---|
+| Audited update or new package is only needed by orphan(s) (directly or transitively) | Medium | Removing the root orphan eliminates the update/chain entirely |
+| Orphan root with an exclusive installed dependency chain | Medium | Unnecessary packages and attack surface; `pacman -Rns` cleans up the chain |
+| Orphan with recent adoption plus source changes | High | §7 orphan-adoption pattern; inspect before trusting |
+| Explicitly installed package with no dependents | — | Not a pacman orphan; do not recommend removal without user intent |
+| `pacman -Rns $(pacman -Qtdq)` | High | Blind removal can delete packages the user relies on; always review the transaction |
+
+A root orphan is the orphan package itself; its exclusive chain is the set
+of packages that only exist because that orphan depends on them. Recommend
+`sudo pacman -Rns <root-orphan(s)>` and let pacman compute the transaction;
+never execute it during the audit.
 
 ## Verdict derivation
 
